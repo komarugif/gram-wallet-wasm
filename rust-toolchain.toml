@@ -1,0 +1,4 @@
+[toolchain]
+# The version the 0.0.1 artifact was built with (verified 2026-11-30). The
+# engine itself asks for rust-version 1.96.1; anything from that up works.
+channel = "1.100.1"

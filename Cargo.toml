@@ -1,0 +1,18 @@
+[package]
+name = "gram-wallet-wasm"
+version = "0.0.1"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+description = "WASM build of wallet-engine for KomaruGram-Go's sandboxed Gram Wallet"
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+# Telegram's wallet engine, pinned to the commit Telegram Desktop 7.3.1 ships
+# (near its v0.0.7 tag). Bump with care: the API is pre-1.0 and moves fast.
+wallet-engine = { git = "https://github.com/i582/wallet-engine.git", rev = "e59e0d89d7ee90c388bf36e3334c5b276f396697" }
+
+[profile.release]
+opt-level = "s"
+panic = "abort"
