@@ -695,8 +695,12 @@ dependencies = [
 
 [[package]]
 name = "gram-wallet-wasm"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
+ "async-trait",
+ "futures",
+ "serde",
+ "serde_json",
  "wallet-engine",
 ]
 

@@ -18,20 +18,92 @@ and AAC decoders — because the money section is not offered to every
 account, and a binary not needed by everyone does not belong in the
 client's own binary.
 
-## What is in the artifact (v0.0.1)
+## The bridge design
 
-The first artifact carries the engine's TON address utilities, the surface
-verified end to end under wazero on 2026-11-30:
+The engine's host contract is six callbacks (protected secrets, a durable
+journal, statusless HTTP) and its API is async. The module turns that
+inside out for a single-threaded wasm sandbox:
 
-| Export | C ABI | Meaning |
+- every host callback is a **synchronous import** the Go host implements
+  (module `host`, one import per call): the import answers within the
+  call, so the engine's futures never wait on anything else;
+- every engine operation is a **blocking export**: `block_on` runs the
+  future to completion inside the call — no reactor, no poll loop, no
+  wasm-bindgen glue;
+- the **data plane** is one scratch buffer in the module's linear memory:
+  the host writes everything it has to say (response bodies, secrets,
+  journal records, diagnostics) as `[u32 length][bytes]` little-endian,
+  and the module hands results back the same way. Strings the module
+  passes the host are plain pointers and lengths.
+
+JSON is the wire format for structured data: every engine type the ABI
+touches is `Serialize`/`Deserialize` with camelCase names, so the host
+parses and builds plain JSON.
+
+## The ABI (v0.0.2)
+
+Status codes are the ABI's contract and are stable within a major version.
+`0` always means success with data in the scratch buffer; a positive code
+names an error kind, with a diagnostic string in the scratch.
+
+### Imports the host implements (module `host`)
+
+| Import | Signature | Codes |
 |---|---|---|
-| `shim_alloc` | `(len: u32) -> *mut u8` | allocate `len` bytes in the module's linear memory for the host to write an input into |
-| `shim_is_valid_address` | `(ptr: *const u8, len: u32) -> u8` | 1 when the string is a valid TON address, 0 when not |
-| `shim_convert_to_raw` | `(ptr: *const u8, len: u32) -> *const u8` | the address converted to its raw `0:…` hex form as a NUL-terminated string, or NULL on invalid input |
+| `host_statusless_http` | `(post: i32, url_ptr, url_len, body_ptr, body_len, timeout_ms: i32) -> i32` | 0 = body in scratch; 1 Offline, 2 Timeout, 3 ConnectionLost, 4 PolicyViolation, 5 ResponseTooLarge, 6 Cancelled, 7 Other |
+| `host_secret_read` | `(reason: i32, prompt_ptr, prompt_len, ref_ptr, ref_len) -> i32` | 0 = secret in scratch; 1 NotFound, 2 AuthenticationFailed, 3 Cancelled, 4 Unavailable, 5 PolicyViolation, 6 Other |
+| `host_secret_store` | `(ref_ptr, ref_len, data_ptr, data_len, require_user_presence: i32) -> i32` | 0 ok; 1..6 as above |
+| `host_secret_delete` | `(ref_ptr, ref_len) -> i32` | 0 ok; 1..6 as above |
+| `host_journal_load` | `(record_id_ptr, record_id_len, slot_ptr, slot_len) -> i32` | 0 = record JSON in scratch; 1 = absent; 2 Unavailable, 3 CorruptData, 4 Cancelled, 5 Other |
+| `host_journal_compare_exchange` | `(mutation_ptr, mutation_len) -> i32` | 0 = result JSON in scratch; 2..5 as above |
 
-`shim_alloc` does not free: inputs are short-lived and the module is
-closed when its sandbox is. A real allocator comes with the host-import
-ABI below.
+The journal records and the compare-exchange mutation are the engine's
+own JSON: `{"version": u64, "payload": [u8]}` and
+`{"key": {"recordId", "slot"}, "expectedVersion": u64|null,
+"replacement": {"version", "payload"}}`; the result is
+`{"applied": bool, "current": {...}|null}`.
+
+The secret-read reason codes: 0 CreateWallet, 1 SignTransfer,
+2 SignTonConnectProof, 3 PrepareKeyRotation, 4 EncryptComment,
+5 DecryptComment, 6 RevealRecoveryPhrase, 7 DeriveTonConnectSessionKey,
+8 SignTonConnectData. The prompt string is user-facing authentication
+text supplied by the engine.
+
+### Exports the host calls
+
+| Export | Signature | Result |
+|---|---|---|
+| `shim_init` | `() -> i32` | module state; 0 ok |
+| `shim_scratch_ptr` / `shim_scratch_len` | `() -> *mut u8` / `() -> u32` | the scratch buffer (4 MiB) |
+| `shim_lifecycle_new` | `() -> i32` | lifecycle over the host's storage |
+| `shim_create_wallet` | `(record_id_ptr, record_id_len) -> i32` | CreatedWallet JSON: descriptor + one-shot 12-word phrase (testnet in this version) |
+| `shim_import_wallet` | `(request_ptr, request_len) -> i32` | ImportWalletRequest JSON in, descriptor JSON out |
+| `shim_reveal_recovery_phrase` | `(descriptor_ptr, descriptor_len) -> i32` | `{"phrase": "..."}` after the host's authentication |
+| `shim_delete_wallet` | `(descriptor_ptr, descriptor_len) -> i32` | deletes the protected secret |
+| `shim_client_open` | `(config_ptr, config_len) -> i32` | WalletClientConfig JSON in |
+| `shim_client_refresh` | `() -> i32` | WalletUpdate JSON |
+| `shim_client_load_more_activity` | `() -> i32` | WalletUpdate JSON |
+| `shim_client_snapshot` | `() -> i32` | WalletSnapshot JSON |
+| `shim_client_shutdown` | `() -> i32` | idempotent |
+| `shim_alloc` | `(len: i32) -> *mut u8` | input buffer (never freed; see v0.0.1) |
+| `shim_is_valid_address` | `(ptr, len) -> i32` | 1 or 0 |
+| `shim_convert_to_raw` | `(ptr, len) -> *const u8` | NUL-terminated raw form, or NULL |
+
+Every structured result comes back through the scratch buffer as
+`[u32 length][bytes]` with the export's return telling success (0) or
+failure (1, a diagnostic string in the scratch; 2, the module is not
+initialized). `shim_create_wallet` pins the network to testnet until the
+client integration chooses; v0.0.3 will take the network as a parameter.
+
+## What was verified (2026-11-30, under wazero in KomaruGram-Go's sandbox)
+
+The full host contract, end to end: creation (mnemonic through the
+protected-secret store import, `require_user_presence` = 1), the reveal
+(read import, reason 6, phrase returned), a client open and refresh — two
+provider requests through the HTTP import answered from Toncenter v2
+fixtures — the snapshot with the account ready and the fixture's
+balance, then shutdown and delete. The Go side of that verification is
+kept for the client's integration tests.
 
 ## Building
 
@@ -41,7 +113,7 @@ cargo build --release --target wasm32-wasip1
 # target/wasm32-wasip1/release/gram_wallet_wasm.wasm
 ```
 
-Versions the released artifact was built with (2026-11-30):
+Versions the v0.0.2 artifact was built with (2026-11-30):
 
 | What | Version |
 |---|---|
@@ -49,6 +121,7 @@ Versions the released artifact was built with (2026-11-30):
 | target | `wasm32-wasip1` |
 | profile | release, `opt-level = "s"`, `panic = "abort"` |
 | wallet-engine | commit `e59e0d8` (near v0.0.7), the pin of tdesktop 7.3.1, as a Cargo git dependency |
+| size | 3.92 MB (3921534 bytes) |
 
 The engine itself asks for `rust-version` 1.96.1; anything from that up
 builds. `rust-toolchain.toml` pins what was actually used.
@@ -59,26 +132,13 @@ macros (serde_derive and friends), and the MSVC linker is not the only
 `/usr/bin/link` (coreutils), and cargo picks it if MSVC's `link.exe` is
 not first in `PATH` — the failure looks like `link: extra operand`. Either
 install Visual Studio Build Tools and build from a shell where
-`link.exe` resolves to MSVC, or do what the 0.0.1 artifact did: a portable
-[winlibs](https://github.com/brechtsaders/winlibs_mingw) MinGW
+`link.exe` resolves to MSVC, or do what the released artifacts did: a
+portable [winlibs](https://github.com/brechtsanders/winlibs_mingw) MinGW
 (x86_64-posix-seh UCRT 16.2.0) first in `PATH` and the
-`stable-x86_64-pc-windows-gnu` host toolchain.
-
-## Roadmap to the full client integration
-
-The engine's host contract is six callbacks (protected secrets, journal,
-statusless HTTP) and its API is async; a single-threaded wasm module
-bridges both through the ABI that is still to design here:
-
-1. host imports: HTTP carried to the client's MTProto
-   `toncenter.performApiRequest` proxy, protected secrets to its
-   TPM-sealed storage, journal to its SQLite;
-2. an exported `poll` the client drives from a goroutine, replacing
-   wasm-bindgen's promise glue;
-3. the wallet lifecycle, transfers, gasless and TON Connect calls above
-   that.
-
-Until then the artifact is what the prototype proved: pure address work.
+`stable-x86_64-pc-windows-gnu` host toolchain. Note also that a
+`rust-toolchain.toml` with `channel = "1.100.1"` resolves to the default
+host's flavour (MSVC on Windows); on a machine without MSVC export
+`RUSTUP_TOOLCHAIN=stable-x86_64-pc-windows-gnu` to override it.
 
 ## License
 
