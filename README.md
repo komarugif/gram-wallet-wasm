@@ -84,6 +84,8 @@ text supplied by the engine.
 | `shim_client_refresh` | `() -> i32` | WalletUpdate JSON |
 | `shim_client_load_more_activity` | `() -> i32` | WalletUpdate JSON |
 | `shim_client_snapshot` | `() -> i32` | WalletSnapshot JSON |
+| `shim_client_send` | `(request_ptr, request_len) -> i32` | SendRequest JSON in, SendResult JSON out. Signs, journals and submits. |
+| `shim_client_resolve_pending` | `() -> i32` | SendSnapshot JSON with the current submission phase and any chain evidence. |
 | `shim_client_shutdown` | `() -> i32` | idempotent |
 | `shim_alloc` | `(len: i32) -> *mut u8` | input buffer (never freed; see v0.0.1) |
 | `shim_is_valid_address` | `(ptr, len) -> i32` | 1 or 0 |

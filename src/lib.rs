@@ -37,7 +37,7 @@ use wallet_engine::{
     HttpRequestId, JournalCompareExchange, JournalCompareExchangeResult, JournalHostError,
     JournalHostErrorKind, JournalKey, JournalRecord, Network, ProtectedSecretHostError,
     ProtectedSecretHostErrorKind, ProtectedSecretRead, ProtectedSecretRef, ProtectedSecretStore,
-    RecoveryPhrase, SecretAccessReason, StatuslessHostError, StatuslessHostErrorKind,
+    RecoveryPhrase, SecretAccessReason, SendRequest, StatuslessHostError, StatuslessHostErrorKind,
     WalletClient, WalletClientConfig, WalletClientError, WalletDescriptor, WalletLifecycle,
     WalletPlatformHost, WalletStatuslessHost,
 };
@@ -207,6 +207,13 @@ fn journal_error(code: i32) -> JournalHostError {
     }
 }
 
+fn invalid_journal_response() -> JournalHostError {
+    JournalHostError::Failed {
+        kind: JournalHostErrorKind::CorruptData,
+        diagnostic: "invalid wallet journal response".to_owned(),
+    }
+}
+
 /// The statusless HTTP host: the Go side carries the request to the
 /// provider (in the client, through MTProto's toncenter proxy).
 struct HostStatusless;
@@ -320,7 +327,7 @@ impl WalletPlatformHost for HostPlatform {
         };
         match code {
             0 => Ok(serde_json::from_slice(&take_scratch())
-                .map_err(|_| journal_error(2))?),
+                .map_err(|_| invalid_journal_response())?),
             1 => Ok(None),
             code => Err(journal_error(code)),
         }
@@ -333,7 +340,7 @@ impl WalletPlatformHost for HostPlatform {
         let json = serde_json::to_vec(&mutation).unwrap_or_default();
         let code = unsafe { host_journal_compare_exchange(json.as_ptr(), json.len() as u32) };
         if code == 0 {
-            serde_json::from_slice(&take_scratch()).map_err(|_| journal_error(2))
+            serde_json::from_slice(&take_scratch()).map_err(|_| invalid_journal_response())
         } else {
             Err(journal_error(code))
         }
@@ -532,6 +539,26 @@ pub extern "C" fn shim_client_load_more_activity() -> i32 {
 /// Returns the current WalletSnapshot as JSON.
 pub extern "C" fn shim_client_snapshot() -> i32 {
     with_state(with_client(|client| async move { client.snapshot() }))
+}
+
+#[unsafe(no_mangle)]
+/// Signs, journals and submits a transfer described by SendRequest JSON.
+pub unsafe extern "C" fn shim_client_send(request_ptr: *const u8, request_len: u32) -> i32 {
+    let request: SendRequest =
+        match serde_json::from_slice(unsafe { slice_at(request_ptr, request_len) }) {
+            Ok(request) => request,
+            Err(error) => {
+                let _ = put_scratch(error.to_string().as_bytes());
+                return 1;
+            }
+        };
+    with_state(with_client(|client| async move { client.send(request).await }))
+}
+
+#[unsafe(no_mangle)]
+/// Reconciles the durable send journal with the chain without signing again.
+pub extern "C" fn shim_client_resolve_pending() -> i32 {
+    with_state(with_client(|client| async move { client.resolve_pending().await }))
 }
 
 #[unsafe(no_mangle)]
