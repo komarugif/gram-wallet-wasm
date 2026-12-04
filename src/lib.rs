@@ -38,8 +38,10 @@ use wallet_engine::{
     JournalHostErrorKind, JournalKey, JournalRecord, Network, ProtectedSecretHostError,
     ProtectedSecretHostErrorKind, ProtectedSecretRead, ProtectedSecretRef, ProtectedSecretStore,
     RecoveryPhrase, SecretAccessReason, SendRequest, StatuslessHostError, StatuslessHostErrorKind,
-    WalletClient, WalletClientConfig, WalletClientError, WalletDescriptor, WalletLifecycle,
-    WalletPlatformHost, WalletStatuslessHost,
+    TonConnectAccountInfo, TonConnectConnectErrorCode, TonConnectDevice, TonConnectDevicePlatform,
+    TonConnectDerivedSession, TonConnectDerivedSessionRequest, TonConnectProofReply,
+    TonConnectProofSignRequest, TonConnectProofSignature, WalletClient, WalletClientConfig,
+    WalletClientError, WalletDescriptor, WalletLifecycle, WalletPlatformHost, WalletStatuslessHost,
 };
 
 // ---------------------------------------------------------------------------
@@ -354,6 +356,9 @@ impl WalletPlatformHost for HostPlatform {
 struct State {
     lifecycle: Option<Arc<WalletLifecycle>>,
     client: Option<Arc<WalletClient>>,
+    // One TON Connect session derived from the wallet key: held between
+    // its derivation and the last packet of the connect it serves.
+    ton_connect: Option<Arc<TonConnectDerivedSession>>,
 }
 
 static STATE: Mutex<Option<State>> = Mutex::new(None);
@@ -409,6 +414,7 @@ pub extern "C" fn shim_init() -> i32 {
         *guard = Some(State {
             lifecycle: None,
             client: None,
+            ton_connect: None,
         });
     }
     0
@@ -616,6 +622,272 @@ pub extern "C" fn shim_client_resolve_pending() -> i32 {
 /// Stops the client. Safe to call more than once.
 pub extern "C" fn shim_client_shutdown() -> i32 {
     with_state(with_client(|client| async move { client.shutdown().await }))
+}
+
+// ---------------------------------------------------------------------------
+// TON Connect: the connect of a dApp the host's user is asked about
+// ---------------------------------------------------------------------------
+
+/// The account of a connect event, the engine's TonConnectAccountInfo with
+/// camelCase names.
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct TonConnectAccount {
+    address: String,
+    network: String,
+    wallet_state_init: String,
+    public_key: Vec<u8>,
+}
+
+/// The ownership proof of a connect event, as the host hands the signature
+/// back: the engine's TonConnectProofReply with camelCase names.
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct TonConnectProof {
+    timestamp: u64,
+    domain: String,
+    payload: String,
+    signature: Vec<u8>,
+}
+
+/// One connect event to seal: the account, the proof when the dApp asked for
+/// one, and the device the wallet advertises.
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct TonConnectSealRequest {
+    event_id: u64,
+    account: TonConnectAccount,
+    proof: Option<TonConnectProof>,
+    device_platform: String,
+    device_app_name: String,
+    device_app_version: String,
+}
+
+/// A failed connection to seal: the protocol code and its message.
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct TonConnectSealErrorRequest {
+    event_id: u64,
+    code: String,
+    message: String,
+}
+
+/// The server's challenge to the session key, as bytes.
+#[derive(serde::Deserialize)]
+struct TonConnectChallengeRequest {
+    challenge: Vec<u8>,
+}
+
+/// The session to derive: the engine's request type carries no serde,
+/// so the host's JSON names it here.
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct TonConnectDeriveRequest {
+    descriptor: WalletDescriptor,
+    dapp_client_id: String,
+    nonce: Vec<u8>,
+}
+
+fn ton_connect_platform(name: &str) -> Result<TonConnectDevicePlatform, String> {
+    match name {
+        "iphone" => Ok(TonConnectDevicePlatform::Iphone),
+        "ipad" => Ok(TonConnectDevicePlatform::Ipad),
+        "android" => Ok(TonConnectDevicePlatform::Android),
+        "windows" => Ok(TonConnectDevicePlatform::Windows),
+        "mac" => Ok(TonConnectDevicePlatform::Mac),
+        "linux" => Ok(TonConnectDevicePlatform::Linux),
+        "browser" => Ok(TonConnectDevicePlatform::Browser),
+        _ => Err("unknown TON Connect device platform".to_owned()),
+    }
+}
+
+fn ton_connect_error_code(code: &str) -> Result<TonConnectConnectErrorCode, String> {
+    match code {
+        "manifestNotFound" => Ok(TonConnectConnectErrorCode::ManifestNotFound),
+        "manifestContent" => Ok(TonConnectConnectErrorCode::ManifestContent),
+        "userDeclined" => Ok(TonConnectConnectErrorCode::UserDeclined),
+        _ => Err("unknown TON Connect error code".to_owned()),
+    }
+}
+
+/// Runs one blocking operation against the derived session in the state.
+fn with_ton_connect<R>(
+    f: impl FnOnce(Arc<TonConnectDerivedSession>) -> Result<R, String>,
+) -> impl FnOnce(&mut State) -> Result<R, String> {
+    move |state: &mut State| {
+        let session = state.ton_connect.clone().ok_or("no TON Connect session")?;
+        f(session)
+    }
+}
+
+#[unsafe(no_mangle)]
+/// Returns the account material of a descriptor: address, network, the
+/// wallet StateInit BoC and the anchor public key. Reads no secret.
+pub unsafe extern "C" fn shim_ton_connect_account(
+    descriptor_ptr: *const u8,
+    descriptor_len: u32,
+) -> i32 {
+    let descriptor: WalletDescriptor =
+        match serde_json::from_slice(unsafe { slice_at(descriptor_ptr, descriptor_len) }) {
+            Ok(descriptor) => descriptor,
+            Err(error) => {
+                let _ = put_scratch(error.to_string().as_bytes());
+                return 1;
+            }
+        };
+    with_state(|state| {
+        let lifecycle = state.lifecycle.clone().ok_or("no lifecycle")?;
+        lifecycle
+            .ton_connect_account(descriptor)
+            .map_err(|error| error.to_string())
+    })
+}
+
+#[unsafe(no_mangle)]
+/// Signs the dApp's ton_proof challenge with the current signing key,
+/// after the host's authentication prompt.
+pub unsafe extern "C" fn shim_ton_connect_sign_proof(request_ptr: *const u8, request_len: u32) -> i32 {
+    let request: TonConnectProofSignRequest =
+        match serde_json::from_slice(unsafe { slice_at(request_ptr, request_len) }) {
+            Ok(request) => request,
+            Err(error) => {
+                let _ = put_scratch(error.to_string().as_bytes());
+                return 1;
+            }
+        };
+    with_state(|state| {
+        let lifecycle = state.lifecycle.clone().ok_or("no lifecycle")?;
+        let signature: TonConnectProofSignature =
+            block_on(lifecycle.sign_ton_connect_proof(request))
+                .map_err(|error| error.to_string())?;
+        Ok(signature)
+    })
+}
+
+#[unsafe(no_mangle)]
+/// Derives the session key pair of one dApp session and holds the session
+/// in the state. Answers with the session's public key (the wallet's client
+/// id) and the signing public key it was derived from.
+pub unsafe extern "C" fn shim_ton_connect_derive_session(
+    request_ptr: *const u8,
+    request_len: u32,
+) -> i32 {
+    let host_request: TonConnectDeriveRequest =
+        match serde_json::from_slice(unsafe { slice_at(request_ptr, request_len) }) {
+            Ok(request) => request,
+            Err(error) => {
+                let _ = put_scratch(error.to_string().as_bytes());
+                return 1;
+            }
+        };
+    let request = TonConnectDerivedSessionRequest {
+        descriptor: host_request.descriptor,
+        dapp_client_id: host_request.dapp_client_id,
+        nonce: host_request.nonce,
+    };
+    with_state(|state| {
+        let lifecycle = state.lifecycle.clone().ok_or("no lifecycle")?;
+        let session = block_on(lifecycle.derive_ton_connect_session(request))
+            .map_err(|error| error.to_string())?;
+        let answer = serde_json::json!({
+            "clientId": session.public_key_hex(),
+            "signingPublicKey": session.signing_public_key(),
+        });
+        state.ton_connect = Some(session);
+        Ok(answer)
+    })
+}
+
+#[unsafe(no_mangle)]
+/// Opens the server's challenge to the session key: the 104 bytes it sealed
+/// to the session under an ephemeral key, answering with the 32-byte proof.
+pub unsafe extern "C" fn shim_ton_connect_challenge(request_ptr: *const u8, request_len: u32) -> i32 {
+    let request: TonConnectChallengeRequest =
+        match serde_json::from_slice(unsafe { slice_at(request_ptr, request_len) }) {
+            Ok(request) => request,
+            Err(error) => {
+                let _ = put_scratch(error.to_string().as_bytes());
+                return 1;
+            }
+        };
+    with_state(with_ton_connect(|session| {
+        let answer = session
+            .open_challenge(request.challenge)
+            .map_err(|error| error.to_string())?;
+        Ok(serde_json::json!({ "answer": answer }))
+    }))
+}
+
+#[unsafe(no_mangle)]
+/// Seals a successful connect event to the dApp: the account with the
+/// proof's public key when a proof was signed, the proof itself, and the
+/// device. Answers with the sealed bytes.
+pub unsafe extern "C" fn shim_ton_connect_seal(request_ptr: *const u8, request_len: u32) -> i32 {
+    let request: TonConnectSealRequest =
+        match serde_json::from_slice(unsafe { slice_at(request_ptr, request_len) }) {
+            Ok(request) => request,
+            Err(error) => {
+                let _ = put_scratch(error.to_string().as_bytes());
+                return 1;
+            }
+        };
+    with_state(with_ton_connect(|session| {
+        let platform = ton_connect_platform(&request.device_platform)?;
+        let account = TonConnectAccountInfo {
+            address: request.account.address,
+            network: request.account.network,
+            wallet_state_init: request.account.wallet_state_init,
+            public_key: request.account.public_key,
+        };
+        let proof = match &request.proof {
+            Some(proof) => Some(TonConnectProofReply {
+                timestamp: proof.timestamp,
+                domain: proof.domain.clone(),
+                payload: proof.payload.clone(),
+                signature: proof.signature.clone(),
+            }),
+            None => None,
+        };
+        let device = TonConnectDevice {
+            platform,
+            app_name: request.device_app_name,
+            app_version: request.device_app_version,
+        };
+        let body = session
+            .encrypt_connect_event(request.event_id, account, proof, device)
+            .map_err(|error| error.to_string())?;
+        Ok(serde_json::json!({ "body": body }))
+    }))
+}
+
+#[unsafe(no_mangle)]
+/// Seals a failed-connection event for the dApp: the refusal the user
+/// made, or the manifest's failure.
+pub unsafe extern "C" fn shim_ton_connect_seal_error(request_ptr: *const u8, request_len: u32) -> i32 {
+    let request: TonConnectSealErrorRequest =
+        match serde_json::from_slice(unsafe { slice_at(request_ptr, request_len) }) {
+            Ok(request) => request,
+            Err(error) => {
+                let _ = put_scratch(error.to_string().as_bytes());
+                return 1;
+            }
+        };
+    with_state(with_ton_connect(|session| {
+        let code = ton_connect_error_code(&request.code)?;
+        let body = session
+            .encrypt_connect_error(request.event_id, code, request.message)
+            .map_err(|error| error.to_string())?;
+        Ok(serde_json::json!({ "body": body }))
+    }))
+}
+
+#[unsafe(no_mangle)]
+/// Drops the held TON Connect session. The key material is gone with it.
+pub extern "C" fn shim_ton_connect_drop_session() -> i32 {
+    with_state(|state| {
+        state.ton_connect = None;
+        Ok(())
+    })
 }
 
 // ---------------------------------------------------------------------------

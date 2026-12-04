@@ -90,6 +90,13 @@ text supplied by the engine.
 | `shim_client_send_boc` | `(request_ptr, request_len) -> i32` | SendBocRequest JSON in, SendResult JSON out. Journals the prepared external BOC before calling the submission host. |
 | `shim_client_resolve_pending` | `() -> i32` | SendSnapshot JSON with the current submission phase and any chain evidence. |
 | `shim_client_shutdown` | `() -> i32` | idempotent |
+| `shim_ton_connect_account` | `(descriptor_ptr, descriptor_len) -> i32` | TonConnectAccountInfo JSON: address, network, walletStateInit, publicKey. Reads no secret. |
+| `shim_ton_connect_sign_proof` | `(request_ptr, request_len) -> i32` | TonConnectProofSignRequest JSON in (descriptor, domain, timestamp, payload), TonConnectProofSignature JSON out. After the host's authentication. |
+| `shim_ton_connect_derive_session` | `(request_ptr, request_len) -> i32` | `{descriptor, dappClientId, nonce}` in, `{clientId, signingPublicKey}` out. The derived session is held in the module state until dropped. |
+| `shim_ton_connect_challenge` | `(request_ptr, request_len) -> i32` | `{challenge: [u8]}` in (the server's 104 bytes), `{answer: [u8]}` out |
+| `shim_ton_connect_seal` | `(request_ptr, request_len) -> i32` | `{eventId, account, proof?, devicePlatform, deviceAppName, deviceAppVersion}` in, `{body: [u8]}` out: the connect event, sealed |
+| `shim_ton_connect_seal_error` | `(request_ptr, request_len) -> i32` | `{eventId, code, message}` in, `{body: [u8]}` out: the refusal, sealed |
+| `shim_ton_connect_drop_session` | `() -> i32` | drops the held session; the key material is gone |
 | `shim_alloc` | `(len: i32) -> *mut u8` | input buffer (never freed; see v0.0.1) |
 | `shim_is_valid_address` | `(ptr, len) -> i32` | 1 or 0 |
 | `shim_convert_to_raw` | `(ptr, len) -> *const u8` | NUL-terminated raw form, or NULL |
@@ -106,7 +113,8 @@ choose the delivery form.
 
 ## What was verified (2026-11-30, under wazero in KomaruGram-Go's sandbox)
 
-The full host contract, end to end: creation (mnemonic through the
+The full host contract, end to end (the TON Connect exports of the
+2026-12-04 build are verified by the client's tests the same way): creation (mnemonic through the
 protected-secret store import, `require_user_presence` = 1), the reveal
 (read import, reason 6, phrase returned), a client open and refresh — two
 provider requests through the HTTP import answered from Toncenter v2
@@ -131,8 +139,8 @@ Build and checksums for `dist/gram_wallet_wasm.wasm.zst`.
 | target | `wasm32-wasip1` |
 | profile | release, `opt-level = "s"`, `panic = "abort"` |
 | wallet-engine | commit `e59e0d8` (near v0.0.7), the pin of tdesktop 7.3.1, as a Cargo git dependency |
-| SHA-256 (wasm) | `c75a508e438c27c6b7960b6fc2ab531e8b2ce6145d222771faa475df5935da12` |
-| SHA-256 (wasm.zst) | `3975ef85a6487956fbdc1da9531a3308edec9d7804d3df1b6fdcf02efb69ba0e` |
+| SHA-256 (wasm) | `c1c3a62b9c534912e33fed4e8dda4549a5a19bbbee8eb5cb0846c7606b03ab88` |
+| SHA-256 (wasm.zst) | `7d4bc3880a495806a80b34406ec5e71545287884b36ad2092026ef549b8d059b` |
 
 The engine itself asks for `rust-version` 1.96.1; anything from that up
 builds. `rust-toolchain.toml` pins what was actually used.
