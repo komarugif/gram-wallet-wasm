@@ -40,7 +40,7 @@ JSON is the wire format for structured data: every engine type the ABI
 touches is `Serialize`/`Deserialize` with camelCase names, so the host
 parses and builds plain JSON.
 
-## The ABI (v0.0.2)
+## The ABI
 
 Status codes are the ABI's contract and are stable within a major version.
 `0` always means success with data in the scratch buffer; a positive code
@@ -85,6 +85,9 @@ text supplied by the engine.
 | `shim_client_load_more_activity` | `() -> i32` | WalletUpdate JSON |
 | `shim_client_snapshot` | `() -> i32` | WalletSnapshot JSON |
 | `shim_client_send` | `(request_ptr, request_len) -> i32` | SendRequest JSON in, SendResult JSON out. Signs, journals and submits. |
+| `shim_client_preview_send` | `(request_ptr, request_len) -> i32` | SendPreviewRequest JSON in. Returns `"ready"`, `"insufficientFunds"` or `"insufficientFees"` in the scratch buffer. The host reads the estimated debit from the emulation response. |
+| `shim_client_prepare_transfer` | `(request_ptr, request_len) -> i32` | PrepareTransferRequest JSON in, PreparedTransfer JSON out. Signs both delivery forms for one sequence number and validity window. |
+| `shim_client_send_boc` | `(request_ptr, request_len) -> i32` | SendBocRequest JSON in, SendResult JSON out. Journals the prepared external BOC before calling the submission host. |
 | `shim_client_resolve_pending` | `() -> i32` | SendSnapshot JSON with the current submission phase and any chain evidence. |
 | `shim_client_shutdown` | `() -> i32` | idempotent |
 | `shim_alloc` | `(len: i32) -> *mut u8` | input buffer (never freed; see v0.0.1) |
@@ -94,8 +97,12 @@ text supplied by the engine.
 Every structured result comes back through the scratch buffer as
 `[u32 length][bytes]` with the export's return telling success (0) or
 failure (1, a diagnostic string in the scratch; 2, the module is not
-initialized). `shim_create_wallet` pins the network to testnet until the
-client integration chooses; v0.0.3 will take the network as a parameter.
+initialized). `shim_create_wallet` creates testnet wallets.
+
+For a sponsored Telegram transfer, prepare both delivery forms, then pass the
+external BOC, sequence number and expiry to `shim_client_send_boc`. The host
+submits both BOCs in the same `wallet.sendTransfer` request so Telegram can
+choose the delivery form.
 
 ## What was verified (2026-11-30, under wazero in KomaruGram-Go's sandbox)
 
@@ -111,11 +118,12 @@ kept for the client's integration tests.
 
 ```sh
 rustup target add wasm32-wasip1
-cargo build --release --target wasm32-wasip1
-# target/wasm32-wasip1/release/gram_wallet_wasm.wasm
+cargo build --locked --release --target wasm32-wasip1
+zstd --ultra -22 -f target/wasm32-wasip1/release/gram_wallet_wasm.wasm \
+  -o dist/gram_wallet_wasm.wasm.zst
 ```
 
-Versions the v0.0.2 artifact was built with (2026-11-30):
+Build and checksums for `dist/gram_wallet_wasm.wasm.zst`.
 
 | What | Version |
 |---|---|
@@ -123,7 +131,8 @@ Versions the v0.0.2 artifact was built with (2026-11-30):
 | target | `wasm32-wasip1` |
 | profile | release, `opt-level = "s"`, `panic = "abort"` |
 | wallet-engine | commit `e59e0d8` (near v0.0.7), the pin of tdesktop 7.3.1, as a Cargo git dependency |
-| size | 3.92 MB (3921534 bytes) |
+| SHA-256 (wasm) | `c75a508e438c27c6b7960b6fc2ab531e8b2ce6145d222771faa475df5935da12` |
+| SHA-256 (wasm.zst) | `3975ef85a6487956fbdc1da9531a3308edec9d7804d3df1b6fdcf02efb69ba0e` |
 
 The engine itself asks for `rust-version` 1.96.1; anything from that up
 builds. `rust-toolchain.toml` pins what was actually used.

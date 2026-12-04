@@ -556,6 +556,57 @@ pub unsafe extern "C" fn shim_client_send(request_ptr: *const u8, request_len: u
 }
 
 #[unsafe(no_mangle)]
+/// Emulates a transfer without accessing the journal or protected secret.
+/// The host reads the full debit from the emulation provider's response.
+pub unsafe extern "C" fn shim_client_preview_send(request_ptr: *const u8, request_len: u32) -> i32 {
+    let request: wallet_engine::SendPreviewRequest =
+        match serde_json::from_slice(unsafe { slice_at(request_ptr, request_len) }) {
+            Ok(request) => request,
+            Err(error) => {
+                let _ = put_scratch(error.to_string().as_bytes());
+                return 1;
+            }
+        };
+    with_state(|state| {
+        let client = state.client.as_ref().ok_or("no client is open")?;
+        match block_on(client.preview_send(request)) {
+            Ok(_) => Ok("ready"),
+            Err(WalletClientError::InsufficientBalance { .. }) => Ok("insufficientFunds"),
+            Err(WalletClientError::InsufficientBalanceForFees { .. }) => Ok("insufficientFees"),
+            Err(error) => Err(client_error(error)),
+        }
+    })
+}
+
+#[unsafe(no_mangle)]
+/// Signs the ordinary and relayed forms using the same sequence and expiration.
+pub unsafe extern "C" fn shim_client_prepare_transfer(request_ptr: *const u8, request_len: u32) -> i32 {
+    let request: wallet_engine::PrepareTransferRequest =
+        match serde_json::from_slice(unsafe { slice_at(request_ptr, request_len) }) {
+            Ok(request) => request,
+            Err(error) => {
+                let _ = put_scratch(error.to_string().as_bytes());
+                return 1;
+            }
+        };
+    with_state(with_client(|client| async move { client.prepare_transfer(request).await }))
+}
+
+#[unsafe(no_mangle)]
+/// Journals the prepared external BOC before calling the submission host.
+pub unsafe extern "C" fn shim_client_send_boc(request_ptr: *const u8, request_len: u32) -> i32 {
+    let request: wallet_engine::SendBocRequest =
+        match serde_json::from_slice(unsafe { slice_at(request_ptr, request_len) }) {
+            Ok(request) => request,
+            Err(error) => {
+                let _ = put_scratch(error.to_string().as_bytes());
+                return 1;
+            }
+        };
+    with_state(with_client(|client| async move { client.send_boc(request).await }))
+}
+
+#[unsafe(no_mangle)]
 /// Reconciles the durable send journal with the chain without signing again.
 pub extern "C" fn shim_client_resolve_pending() -> i32 {
     with_state(with_client(|client| async move { client.resolve_pending().await }))
