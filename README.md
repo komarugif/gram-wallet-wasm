@@ -97,6 +97,13 @@ text supplied by the engine.
 | `shim_ton_connect_seal` | `(request_ptr, request_len) -> i32` | `{eventId, account, proof?, devicePlatform, deviceAppName, deviceAppVersion}` in, `{body: [u8]}` out: the connect event, sealed |
 | `shim_ton_connect_seal_error` | `(request_ptr, request_len) -> i32` | `{eventId, code, message}` in, `{body: [u8]}` out: the refusal, sealed |
 | `shim_ton_connect_drop_session` | `() -> i32` | drops the held session; the key material is gone |
+| `shim_ton_connect_decrypt_request` | `(request_ptr, request_len) -> i32` | `{body: [u8], now: u64}` in: one request the server relayed, sealed to the session key. Out: `{kind, id, method, requestId?, send?, signData?, errorCode?, errorMessage?}` — `sendTransaction` carries the engine's own SendRequest JSON, `signData` its payload, `disconnect` nothing, `unsupported` the RPC error to answer with. |
+| `shim_ton_connect_sign_data` | `(request_ptr, request_len) -> i32` | `{descriptor, request, domain, timestamp}` in, the engine's signed data out, after the host's authentication |
+| `shim_ton_connect_seal_response` | `(request_ptr, request_len) -> i32` | `{requestId, signedBoc? \| signedData?}` in, `{body: [u8]}` out: the accepted `sendTransaction` or `signData` response, sealed |
+| `shim_ton_connect_seal_disconnect` | `(request_ptr, request_len) -> i32` | `{requestId}` in, `{body: [u8]}` out: the accepted dApp-initiated disconnect, sealed |
+| `shim_ton_connect_seal_request_error` | `(request_ptr, request_len) -> i32` | `{requestId, code, message}` in — `code` one of `unknown`, `badRequest`, `unknownApp`, `userDeclined`, `methodNotSupported` — `{body: [u8]}` out: the refusal, sealed |
+| `shim_ton_connect_export_session` | `() -> i32` | `{persisted}` out: the held session's key pair as the engine's `PersistedSessionKeyPair` JSON, for the host's protected storage |
+| `shim_ton_connect_restore_session` | `(request_ptr, request_len) -> i32` | `{persisted, dappClientId, signingPublicKey, address, network}` in: the stored session restored into the module state. Reads no protected secret. |
 | `shim_alloc` | `(len: i32) -> *mut u8` | input buffer (never freed; see v0.0.1) |
 | `shim_is_valid_address` | `(ptr, len) -> i32` | 1 or 0 |
 | `shim_convert_to_raw` | `(ptr, len) -> *const u8` | NUL-terminated raw form, or NULL |
@@ -110,6 +117,36 @@ For a sponsored Telegram transfer, prepare both delivery forms, then pass the
 external BOC, sequence number and expiry to `shim_client_send_boc`. The host
 submits both BOCs in the same `wallet.sendTransfer` request so Telegram can
 choose the delivery form.
+
+## The engine patch
+
+The tree under `engine/` is upstream's, at the commit `Cargo.toml` pins,
+with `patches/0001-restore-derived-session.patch` applied — the way
+tdesktop carries its own `wallet-engine.patch` over its pin. The patch
+adds two methods to `TonConnectDerivedSession`, nothing else:
+
+- `persisted_keypair_json()` — the session's key pair as the engine's own
+  `PersistedSessionKeyPair` JSON, for a host that offers to keep the
+  session key in its protected storage;
+- `restore(persisted, dappClientId, signingPublicKey, address, network)` —
+  the session back from that pair and the public fields the connect
+  answered.
+
+Upstream keeps no session material anywhere by design: every device
+re-derives the session from the wallet's secret when a request needs it.
+KomaruGram-Go has no vault to keep a derived secret warm in, so its host
+offers the user the choice (GRAM_WALLET.md §2.5), and a kept key lets the
+requests of a connected dApp be served without asking for the wallet's
+secret again. Everything the session validates — the request's network,
+address and client id, the signature's signing key — is checked by the
+engine on every use, restored or derived.
+
+To move to a new engine commit: vendor its tree into `engine/` (without
+`.git`, without the directories its `Cargo.toml` already excludes from
+the workspace — `bindgen`, `examples`, `web`, `verification`, `xtask`,
+`packaging` — and without its `.gitattributes`, which tracks the example
+snapshots in git-lfs), re-apply `patches/` (or drop the ones upstream
+took), and update the `rev` in `Cargo.toml` in the same change.
 
 ## What was verified (2026-11-30, under wazero in KomaruGram-Go's sandbox)
 
@@ -131,6 +168,12 @@ zstd --ultra -22 -f target/wasm32-wasip1/release/gram_wallet_wasm.wasm \
   -o dist/gram_wallet_wasm.wasm.zst
 ```
 
+The released `dist/gram_wallet_wasm.wasm.zst` files were compressed with
+the `zstd --ultra -22` the command names where the zstd CLI was at hand,
+and with Go's `klauspost/compress` at encoder level 22 where it was not —
+the same library the client decompresses with, and the same frame format
+either way.
+
 Build and checksums for `dist/gram_wallet_wasm.wasm.zst`.
 
 | What | Version |
@@ -138,9 +181,9 @@ Build and checksums for `dist/gram_wallet_wasm.wasm.zst`.
 | rustc | 1.100.1 (2026-11-25), pinned in `rust-toolchain.toml` |
 | target | `wasm32-wasip1` |
 | profile | release, `opt-level = "s"`, `panic = "abort"` |
-| wallet-engine | commit `e59e0d8` (near v0.0.7), the pin of tdesktop 7.3.1, as a Cargo git dependency |
-| SHA-256 (wasm) | `c1c3a62b9c534912e33fed4e8dda4549a5a19bbbee8eb5cb0846c7606b03ab88` |
-| SHA-256 (wasm.zst) | `7d4bc3880a495806a80b34406ec5e71545287884b36ad2092026ef549b8d059b` |
+| wallet-engine | commit `e59e0d8` (near v0.0.7), the pin of tdesktop 7.3.1: the git dependency, patched to the tree vendored under `engine/` with `patches/0001-restore-derived-session.patch` applied |
+| SHA-256 (wasm) | `0501b7273d2dba4bce6b5c715b9e7287e2b5c5ddf3f3ec68638d58d474ac3d26` |
+| SHA-256 (wasm.zst) | `dee3ba7322650509ff7eb2d0871e639f59d0e1d9471fe566265f3d7ceef76e44` |
 
 The engine itself asks for `rust-version` 1.96.1; anything from that up
 builds. `rust-toolchain.toml` pins what was actually used.

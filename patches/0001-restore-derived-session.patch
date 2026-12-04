@@ -1,0 +1,63 @@
+--- a/src/ton_connect/derived.rs
++++ b/src/ton_connect/derived.rs
+@@ -172,6 +172,60 @@
+         })
+     }
+ 
++    /// Serializes the session's key pair for the host's protected storage.
++    ///
++    /// The JSON is the engine's `PersistedSessionKeyPair`: `publicKey` and
++    /// `secretKey` in lowercase hex. A host that keeps it must protect it the
++    /// way it protects the wallet's own secrets: `secretKey` decrypts and
++    /// impersonates the session.
++    ///
++    /// KomaruGram's host contract: the host may offer the user to keep the
++    /// session key in its own protected storage, so a request that arrives
++    /// later does not ask for the wallet's secret again. Upstream keeps no
++    /// session material anywhere; this export hands the pair to the host,
++    /// which persists or drops it by its own policy.
++    pub fn persisted_keypair_json(&self) -> Result<String, TonConnectSessionError> {
++        serde_json::to_string(&self.crypto.persisted_keypair()).map_err(session_error)
++    }
++
++    /// Restores a session the host stored, from its key pair and the public
++    /// fields the connect answered: the dApp client id, the signing public
++    /// key the session was derived from, and the account's address and
++    /// network, each in the form [`crate::TonConnectAccountInfo`] carries
++    /// them. The pair's keys must match each other, as `from_persisted`
++    /// checks; a rotation after the session was stored makes the `signData`
++    /// success path refuse loudly, and a changed wallet fails every
++    /// request's own validation.
++    pub fn restore(
++        persisted_keypair_json: String,
++        dapp_client_id: String,
++        signing_public_key: Vec<u8>,
++        address: String,
++        network: String,
++    ) -> Result<Arc<Self>, TonConnectSessionError> {
++        let pair = serde_json::from_str::<ton_connect_core::PersistedSessionKeyPair>(
++            &persisted_keypair_json,
++        )
++        .map_err(session_error)?;
++        let crypto = SessionCrypto::from_persisted(&pair).map_err(session_error)?;
++        let peer = dapp_client_id
++            .parse::<ClientId>()
++            .map_err(|_| failed("TON Connect dApp client id must be 64 hex characters"))?;
++        let signing_public_key = <[u8; 32]>::try_from(signing_public_key)
++            .map_err(|_| failed("TON Connect signing public key must contain 32 bytes"))?;
++        let address = address
++            .parse::<RawAccountAddress>()
++            .map_err(session_error)?;
++        let network = NetworkId::try_from(network.as_str()).map_err(session_error)?;
++        Ok(Arc::new(Self {
++            crypto,
++            peer,
++            signing_public_key,
++            address,
++            network,
++        }))
++    }
++
+     /// Serializes `payload` and seals it to the dApp as raw `nonce || box` bytes.
+     fn encrypt<T: Serialize>(&self, payload: &T) -> Result<Vec<u8>, TonConnectSessionError> {
+         let plaintext = serde_json::to_vec(payload).map_err(session_error)?;

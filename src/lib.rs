@@ -891,6 +891,418 @@ pub extern "C" fn shim_ton_connect_drop_session() -> i32 {
 }
 
 // ---------------------------------------------------------------------------
+// TON Connect: the requests of a connected dApp
+// ---------------------------------------------------------------------------
+
+/// One decrypted dApp request, the engine's TonConnectIncomingRequest with
+/// camelCase names. The send request is the engine's own SendRequest JSON,
+/// so the host signs and submits it the way it signs its own transfers.
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct TonConnectDecryptedRequest {
+    kind: &'static str,
+    id: String,
+    method: String,
+    /// The id as a signed 64-bit value when it is a canonical decimal, else
+    /// absent: the host refuses to answer a request whose id is not one.
+    request_id: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    send: Option<wallet_engine::SendRequest>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    sign_data: Option<TonConnectSignDataWire>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error_code: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error_message: Option<String>,
+}
+
+/// The data of one signData request, as it crosses the ABI. The engine's
+/// own record carries no serde, so the shim mirrors it; the payload is
+/// exactly what the dApp sent.
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct TonConnectSignDataWire {
+    payload: TonConnectSignDataPayloadWire,
+    network: Option<String>,
+    from: Option<String>,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase", tag = "kind")]
+enum TonConnectSignDataPayloadWire {
+    Text { text: String },
+    Binary { bytes: String },
+    Cell { schema: String, cell: String },
+}
+
+/// A signed signData request, as it crosses the ABI back and forth between
+/// the signing and the sealing call.
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct TonConnectSignedDataWire {
+    request: TonConnectSignDataWire,
+    domain: String,
+    timestamp: u64,
+    signature: Vec<u8>,
+    public_key: Vec<u8>,
+}
+
+/// The request to decrypt: the raw `nonce || box` bytes the server relayed,
+/// and the current Unix time the request's validity is checked against.
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct TonConnectDecryptRequest {
+    body: Vec<u8>,
+    now: u64,
+}
+
+/// The session to restore, as the host stored it at the connect: the
+/// engine's key-pair JSON and the public fields of the session.
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct TonConnectRestoreRequest {
+    persisted: String,
+    dapp_client_id: String,
+    signing_public_key: Vec<u8>,
+    address: String,
+    network: String,
+}
+
+/// The response to seal to the dApp: the request id and what answers it —
+/// the signed BoC of a sendTransaction, or the signed data of a signData.
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct TonConnectSealResponseRequest {
+    request_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    signed_boc: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    signed_data: Option<TonConnectSignedDataWire>,
+}
+
+/// The refusal of one request: the protocol's RPC error.
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct TonConnectSealRequestError {
+    request_id: String,
+    code: String,
+    message: String,
+}
+
+/// The signData request to sign: the wallet whose key signs, the decoded
+/// request, the domain the user approved, and the Unix signing time.
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct TonConnectSignDataSign {
+    descriptor: WalletDescriptor,
+    request: TonConnectSignDataWire,
+    domain: String,
+    timestamp: u64,
+}
+
+fn ton_connect_rpc_error_code(code: &str) -> Result<wallet_engine::TonConnectRpcErrorCode, String> {
+    match code {
+        "unknown" => Ok(wallet_engine::TonConnectRpcErrorCode::Unknown),
+        "badRequest" => Ok(wallet_engine::TonConnectRpcErrorCode::BadRequest),
+        "unknownApp" => Ok(wallet_engine::TonConnectRpcErrorCode::UnknownApp),
+        "userDeclined" => Ok(wallet_engine::TonConnectRpcErrorCode::UserDeclined),
+        "methodNotSupported" => Ok(wallet_engine::TonConnectRpcErrorCode::MethodNotSupported),
+        _ => Err("unknown TON Connect RPC error code".to_owned()),
+    }
+}
+
+fn sign_data_wire(request: wallet_engine::TonConnectSignDataRequest) -> TonConnectSignDataWire {
+    let payload = match request.payload {
+        wallet_engine::TonConnectSignDataPayload::Text { text } => {
+            TonConnectSignDataPayloadWire::Text { text }
+        }
+        wallet_engine::TonConnectSignDataPayload::Binary { bytes } => {
+            TonConnectSignDataPayloadWire::Binary { bytes }
+        }
+        wallet_engine::TonConnectSignDataPayload::Cell { schema, cell } => {
+            TonConnectSignDataPayloadWire::Cell { schema, cell }
+        }
+    };
+    TonConnectSignDataWire {
+        payload,
+        network: request.network,
+        from: request.from,
+    }
+}
+
+fn sign_data_engine(wire: TonConnectSignDataWire) -> wallet_engine::TonConnectSignDataRequest {
+    let payload = match wire.payload {
+        TonConnectSignDataPayloadWire::Text { text } => {
+            wallet_engine::TonConnectSignDataPayload::Text { text }
+        }
+        TonConnectSignDataPayloadWire::Binary { bytes } => {
+            wallet_engine::TonConnectSignDataPayload::Binary { bytes }
+        }
+        TonConnectSignDataPayloadWire::Cell { schema, cell } => {
+            wallet_engine::TonConnectSignDataPayload::Cell { schema, cell }
+        }
+    };
+    wallet_engine::TonConnectSignDataRequest {
+        payload,
+        network: wire.network,
+        from: wire.from,
+    }
+}
+
+#[unsafe(no_mangle)]
+/// Decrypts and validates one request the server relayed: the raw
+/// `nonce || box` bytes sealed to the session key. Answers with the
+/// request's id, its kind, and its data — a sendTransaction as the
+/// engine's own SendRequest JSON, a signData as its payload, a
+/// disconnect or an unsupported method with the error to answer it.
+pub unsafe extern "C" fn shim_ton_connect_decrypt_request(
+    request_ptr: *const u8,
+    request_len: u32,
+) -> i32 {
+    let request: TonConnectDecryptRequest =
+        match serde_json::from_slice(unsafe { slice_at(request_ptr, request_len) }) {
+            Ok(request) => request,
+            Err(error) => {
+                let _ = put_scratch(error.to_string().as_bytes());
+                return 1;
+            }
+        };
+    with_state(with_ton_connect(|session| {
+        let decrypted = session
+            .decrypt_request(request.body, request.now)
+            .map_err(|error| error.to_string())?;
+        let (kind, id, method, send, sign_data, error_code, error_message) = match decrypted
+            .request
+        {
+            wallet_engine::TonConnectIncomingRequest::SendTransaction { id, method, request } => (
+                "sendTransaction",
+                id,
+                method,
+                Some(request),
+                None,
+                None,
+                None,
+            ),
+            wallet_engine::TonConnectIncomingRequest::SignData { id, method, request } => (
+                "signData",
+                id,
+                method,
+                None,
+                Some(sign_data_wire(request)),
+                None,
+                None,
+            ),
+            wallet_engine::TonConnectIncomingRequest::Disconnect { id, method } => {
+                ("disconnect", id, method, None, None, None, None)
+            }
+            wallet_engine::TonConnectIncomingRequest::Unsupported {
+                id,
+                method,
+                error_code,
+                error_message,
+            } => {
+                let code = match error_code {
+                    wallet_engine::TonConnectRpcErrorCode::Unknown => "unknown",
+                    wallet_engine::TonConnectRpcErrorCode::BadRequest => "badRequest",
+                    wallet_engine::TonConnectRpcErrorCode::UnknownApp => "unknownApp",
+                    wallet_engine::TonConnectRpcErrorCode::UserDeclined => "userDeclined",
+                    wallet_engine::TonConnectRpcErrorCode::MethodNotSupported => {
+                        "methodNotSupported"
+                    }
+                };
+                ("unsupported", id, method, None, None, Some(code.to_owned()), Some(error_message))
+            }
+            wallet_engine::TonConnectIncomingRequest::SignMessage { .. } => (
+                "unsupported",
+                String::new(),
+                String::new(),
+                None,
+                None,
+                Some("methodNotSupported".to_owned()),
+                Some("Method is not supported".to_owned()),
+            ),
+        };
+        Ok(TonConnectDecryptedRequest {
+            kind,
+            id,
+            method,
+            request_id: decrypted.request_id,
+            send,
+            sign_data,
+            error_code,
+            error_message,
+        })
+    }))
+}
+
+#[unsafe(no_mangle)]
+/// Signs one signData request with the wallet's current signing key, after
+/// the host's authentication prompt. Answers with the signed data the
+/// success response is sealed with.
+pub unsafe extern "C" fn shim_ton_connect_sign_data(request_ptr: *const u8, request_len: u32) -> i32 {
+    let request: TonConnectSignDataSign =
+        match serde_json::from_slice(unsafe { slice_at(request_ptr, request_len) }) {
+            Ok(request) => request,
+            Err(error) => {
+                let _ = put_scratch(error.to_string().as_bytes());
+                return 1;
+            }
+        };
+    with_state(|state| {
+        let lifecycle = state.lifecycle.clone().ok_or("no lifecycle")?;
+        let signed: wallet_engine::TonConnectSignedData =
+            block_on(lifecycle.sign_ton_connect_data(
+                wallet_engine::TonConnectSignDataSignRequest {
+                    descriptor: request.descriptor,
+                    request: sign_data_engine(request.request),
+                    domain: request.domain,
+                    timestamp: request.timestamp,
+                },
+            ))
+            .map_err(|error| error.to_string())?;
+        Ok(TonConnectSignedDataWire {
+            request: sign_data_wire(signed.request),
+            domain: signed.domain,
+            timestamp: signed.timestamp,
+            signature: signed.signature,
+            public_key: signed.public_key,
+        })
+    })
+}
+
+#[unsafe(no_mangle)]
+/// Seals the response to one request: the signed BoC of an accepted
+/// sendTransaction, or the signed data of an accepted signData. Answers
+/// with the sealed bytes the server relays to the dApp.
+pub unsafe extern "C" fn shim_ton_connect_seal_response(
+    request_ptr: *const u8,
+    request_len: u32,
+) -> i32 {
+    let request: TonConnectSealResponseRequest =
+        match serde_json::from_slice(unsafe { slice_at(request_ptr, request_len) }) {
+            Ok(request) => request,
+            Err(error) => {
+                let _ = put_scratch(error.to_string().as_bytes());
+                return 1;
+            }
+        };
+    with_state(with_ton_connect(|session| {
+        let body = match (request.signed_boc, request.signed_data) {
+            (Some(boc), _) => session
+                .encrypt_send_success(request.request_id, boc)
+                .map_err(|error| error.to_string())?,
+            (None, Some(data)) => session
+                .encrypt_sign_data_success(
+                    request.request_id,
+                    wallet_engine::TonConnectSignedData {
+                        request: sign_data_engine(data.request),
+                        domain: data.domain,
+                        timestamp: data.timestamp,
+                        signature: data.signature,
+                        public_key: data.public_key,
+                    },
+                )
+                .map_err(|error| error.to_string())?,
+            (None, None) => {
+                return Err("nothing to seal into a TON Connect response".to_owned())
+            }
+        };
+        Ok(serde_json::json!({ "body": body }))
+    }))
+}
+
+#[unsafe(no_mangle)]
+/// Seals the response of a dApp-initiated disconnect: an empty result.
+pub unsafe extern "C" fn shim_ton_connect_seal_disconnect(
+    request_ptr: *const u8,
+    request_len: u32,
+) -> i32 {
+    let request: TonConnectSealResponseRequest =
+        match serde_json::from_slice(unsafe { slice_at(request_ptr, request_len) }) {
+            Ok(request) => request,
+            Err(error) => {
+                let _ = put_scratch(error.to_string().as_bytes());
+                return 1;
+            }
+        };
+    with_state(with_ton_connect(|session| {
+        let body = session
+            .encrypt_disconnect_success(request.request_id)
+            .map_err(|error| error.to_string())?;
+        Ok(serde_json::json!({ "body": body }))
+    }))
+}
+
+#[unsafe(no_mangle)]
+/// Seals the refusal of one request: the protocol's RPC error, named by
+/// its ABI code, with the message the dApp reads.
+pub unsafe extern "C" fn shim_ton_connect_seal_request_error(
+    request_ptr: *const u8,
+    request_len: u32,
+) -> i32 {
+    let request: TonConnectSealRequestError =
+        match serde_json::from_slice(unsafe { slice_at(request_ptr, request_len) }) {
+            Ok(request) => request,
+            Err(error) => {
+                let _ = put_scratch(error.to_string().as_bytes());
+                return 1;
+            }
+        };
+    with_state(with_ton_connect(|session| {
+        let code = ton_connect_rpc_error_code(&request.code)?;
+        let body = session
+            .encrypt_error(request.request_id, code, request.message)
+            .map_err(|error| error.to_string())?;
+        Ok(serde_json::json!({ "body": body }))
+    }))
+}
+
+#[unsafe(no_mangle)]
+/// Answers the held session's key pair as the engine's JSON, for the host
+/// to keep in its protected storage when the user chose to keep it. The
+/// host combines it with the public fields it already has — the dApp client
+/// id, the signing public key, the account's address and network — into
+/// what shim_ton_connect_restore_session takes back.
+pub extern "C" fn shim_ton_connect_export_session() -> i32 {
+    with_state(with_ton_connect(|session| {
+        let persisted = session
+            .persisted_keypair_json()
+            .map_err(|error| error.to_string())?;
+        Ok(serde_json::json!({ "persisted": persisted }))
+    }))
+}
+
+#[unsafe(no_mangle)]
+/// Restores a session the host stored at the connect, and holds it in the
+/// state. Reads no protected secret: the key pair the host hands is the
+/// session's own.
+pub unsafe extern "C" fn shim_ton_connect_restore_session(
+    request_ptr: *const u8,
+    request_len: u32,
+) -> i32 {
+    let request: TonConnectRestoreRequest =
+        match serde_json::from_slice(unsafe { slice_at(request_ptr, request_len) }) {
+            Ok(request) => request,
+            Err(error) => {
+                let _ = put_scratch(error.to_string().as_bytes());
+                return 1;
+            }
+        };
+    with_state(|state| {
+        let session = wallet_engine::TonConnectDerivedSession::restore(
+            request.persisted,
+            request.dapp_client_id,
+            request.signing_public_key,
+            request.address,
+            request.network,
+        )
+        .map_err(|error| error.to_string())?;
+        state.ton_connect = Some(session);
+        Ok(())
+    })
+}
+
+// ---------------------------------------------------------------------------
 // The address utilities of v0.0.1, unchanged
 // ---------------------------------------------------------------------------
 
