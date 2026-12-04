@@ -1257,6 +1257,38 @@ pub unsafe extern "C" fn shim_ton_connect_seal_request_error(
     }))
 }
 
+/// The wallet-initiated disconnect event to seal, under the event id the
+/// server issued for it.
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct TonConnectDisconnectEvent {
+    event_id: u64,
+}
+
+#[unsafe(no_mangle)]
+/// Seals the wallet-initiated disconnect event, under the event id the
+/// server issued for it: how the dApp learns the wallet went, not that it
+/// stopped answering.
+pub unsafe extern "C" fn shim_ton_connect_seal_disconnect_event(
+    request_ptr: *const u8,
+    request_len: u32,
+) -> i32 {
+    let request: TonConnectDisconnectEvent =
+        match serde_json::from_slice(unsafe { slice_at(request_ptr, request_len) }) {
+            Ok(request) => request,
+            Err(error) => {
+                let _ = put_scratch(error.to_string().as_bytes());
+                return 1;
+            }
+        };
+    with_state(with_ton_connect(|session| {
+        let body = session
+            .encrypt_disconnect_event(request.event_id)
+            .map_err(|error| error.to_string())?;
+        Ok(serde_json::json!({ "body": body }))
+    }))
+}
+
 #[unsafe(no_mangle)]
 /// Answers the held session's key pair as the engine's JSON, for the host
 /// to keep in its protected storage when the user chose to keep it. The

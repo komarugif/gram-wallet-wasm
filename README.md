@@ -104,6 +104,7 @@ text supplied by the engine.
 | `shim_ton_connect_seal_request_error` | `(request_ptr, request_len) -> i32` | `{requestId, code, message}` in — `code` one of `unknown`, `badRequest`, `unknownApp`, `userDeclined`, `methodNotSupported` — `{body: [u8]}` out: the refusal, sealed |
 | `shim_ton_connect_export_session` | `() -> i32` | `{persisted}` out: the held session's key pair as the engine's `PersistedSessionKeyPair` JSON, for the host's protected storage |
 | `shim_ton_connect_restore_session` | `(request_ptr, request_len) -> i32` | `{persisted, dappClientId, signingPublicKey, address, network}` in: the stored session restored into the module state. Reads no protected secret. |
+| `shim_ton_connect_seal_disconnect_event` | `(request_ptr, request_len) -> i32` | `{eventId}` in, `{body: [u8]}` out: the wallet-initiated disconnect event, sealed |
 | `shim_alloc` | `(len: i32) -> *mut u8` | input buffer (never freed; see v0.0.1) |
 | `shim_is_valid_address` | `(ptr, len) -> i32` | 1 or 0 |
 | `shim_convert_to_raw` | `(ptr, len) -> *const u8` | NUL-terminated raw form, or NULL |
@@ -182,8 +183,8 @@ Build and checksums for `dist/gram_wallet_wasm.wasm.zst`.
 | target | `wasm32-wasip1` |
 | profile | release, `opt-level = "s"`, `panic = "abort"` |
 | wallet-engine | commit `e59e0d8` (near v0.0.7), the pin of tdesktop 7.3.1: the git dependency, patched to the tree vendored under `engine/` with `patches/0001-restore-derived-session.patch` applied |
-| SHA-256 (wasm) | `0501b7273d2dba4bce6b5c715b9e7287e2b5c5ddf3f3ec68638d58d474ac3d26` |
-| SHA-256 (wasm.zst) | `dee3ba7322650509ff7eb2d0871e639f59d0e1d9471fe566265f3d7ceef76e44` |
+| SHA-256 (wasm) | `824173d4b7e4b791766279a437938be29dc3efa59257fc41c45ae1ef801c831b` |
+| SHA-256 (wasm.zst) | `5fb5b56e10c55edaf59bd890887c18713b4e57fa74cde082c877f8ddd04ef02d` |
 
 The engine itself asks for `rust-version` 1.96.1; anything from that up
 builds. `rust-toolchain.toml` pins what was actually used.
